@@ -339,6 +339,322 @@ async function runUnitTests() {
     assert.notStrictEqual(oldHash, newHash, 'schemaHash should update when an arbitrary migration is removed')
   }
 
+  // Test 7: Dropping removed indexes & protecting SQLite autoindexes (mock DB)
+  {
+    const existingIndexes = [
+      { seq: 0, name: 'sqlite_autoindex_products_1', unique: 1, origin: 'pk', partial: 0 },
+      { seq: 1, name: 'sqlite_autoindex_products_2', unique: 1, origin: 'u', partial: 0 },
+      { seq: 2, name: 'products_price_idx', unique: 0, origin: 'c', partial: 0 },
+      { seq: 3, name: 'products_oldField_idx', unique: 0, origin: 'c', partial: 0 },
+      { seq: 4, name: 'idx_custom_removed', unique: 1, origin: 'c', partial: 1 },
+      { seq: 5, name: 'products_cat_name_idx', unique: 0, origin: 'c', partial: 0 },
+    ]
+    const executedStatements = []
+    const mockDb = {
+      prepare(sql) {
+        return {
+          bind() {
+            return this
+          },
+          async run() {
+            executedStatements.push(sql)
+            if (sql.startsWith('PRAGMA table_list')) {
+              return { results: [{ name: 'products' }] }
+            }
+            if (sql.startsWith('PRAGMA table_info')) {
+              return { results: [{ name: 'id' }, { name: 'price' }] }
+            }
+            if (sql.startsWith('PRAGMA index_list')) {
+              return { results: existingIndexes }
+            }
+            return { success: true }
+          },
+          async first() {
+            return null
+          },
+        }
+      },
+    }
+
+    class Product {
+      static properties = {
+        id: { type: String, primaryKey: true },
+        price: { type: Number, index: true },
+      }
+    }
+
+    const migrations = new Migrations(mockDb, [Product])
+    await migrations.run()
+
+    assert(
+      executedStatements.some((s) => s === 'DROP INDEX IF EXISTS "products_oldField_idx"'),
+      'Should drop removed single-column index'
+    )
+    assert(
+      executedStatements.some((s) => s === 'DROP INDEX IF EXISTS "idx_custom_removed"'),
+      'Should drop removed custom-named index'
+    )
+    assert(
+      executedStatements.some((s) => s === 'DROP INDEX IF EXISTS "products_cat_name_idx"'),
+      'Should drop removed composite index'
+    )
+    assert(
+      !executedStatements.some((s) => s.includes('sqlite_autoindex_products_1')),
+      'Should never drop primary key autoindex'
+    )
+    assert(
+      !executedStatements.some((s) => s.includes('sqlite_autoindex_products_2')),
+      'Should never drop unique constraint autoindex'
+    )
+    assert(
+      !executedStatements.some((s) => s.includes('DROP INDEX') && s.includes('products_price_idx')),
+      'Should not drop still-declared index'
+    )
+    assert(
+      !executedStatements.some((s) => s.includes('CREATE') && s.includes('products_price_idx')),
+      'Should not recreate unchanged index'
+    )
+  }
+
+  // Test 8: Fallback metadata mismatch detection when sqlite_master returns no rows (mock DB)
+  {
+    const executedStatements = []
+    const mockDb = {
+      prepare(sql) {
+        return {
+          bind() {
+            return this
+          },
+          async run() {
+            executedStatements.push(sql)
+            if (sql.startsWith('PRAGMA table_list')) {
+              return { results: [{ name: 'users' }] }
+            }
+            if (sql.startsWith('PRAGMA table_info')) {
+              return { results: [{ name: 'id' }, { name: 'email' }] }
+            }
+            if (sql.startsWith('PRAGMA index_list')) {
+              return {
+                results: [
+                  { seq: 0, name: 'sqlite_autoindex_users_1', unique: 1, origin: 'pk', partial: 0 },
+                  { seq: 1, name: 'users_email_idx', unique: 0, origin: 'c', partial: 0 },
+                ],
+              }
+            }
+            return { success: true }
+          },
+          async first() {
+            return null
+          },
+        }
+      },
+    }
+
+    class User {
+      static properties = {
+        id: { type: String, primaryKey: true },
+        email: { type: String, index: { unique: true } },
+      }
+    }
+
+    const migrations = new Migrations(mockDb, [User])
+    await migrations.run()
+
+    const dropIdx = executedStatements.findIndex((s) => s === 'DROP INDEX IF EXISTS "users_email_idx"')
+    const createIdx = executedStatements.findIndex((s) =>
+      s.includes('CREATE UNIQUE INDEX IF NOT EXISTS users_email_idx ON users (email)')
+    )
+    assert(dropIdx !== -1, 'Should drop index when unique flag changed')
+    assert(createIdx !== -1, 'Should recreate index with UNIQUE')
+    assert(dropIdx < createIdx, 'Should drop old index before recreating it')
+  }
+
+  // Test 9: Real SQLite end-to-end declarative index drop & update lifecycle
+  let DatabaseSync
+  try {
+    ;({ DatabaseSync } = await import('node:sqlite'))
+  } catch {
+    console.log('Skipping node:sqlite end-to-end tests (node:sqlite unavailable on this Node version)')
+  }
+
+  if (DatabaseSync) {
+    const sqlite = new DatabaseSync(':memory:')
+    const executedSql = []
+
+    const d1Adapter = {
+      prepare(sql) {
+        let boundArgs = []
+        return {
+          bind(...args) {
+            boundArgs = args
+            return this
+          },
+          async run() {
+            executedSql.push(sql)
+            const stmt = sqlite.prepare(sql)
+            const trimmed = sql.trim().toUpperCase()
+            if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA')) {
+              const results = stmt.all(...boundArgs)
+              return { results, success: true }
+            }
+            stmt.run(...boundArgs)
+            return { success: true }
+          },
+          async first(col) {
+            const stmt = sqlite.prepare(sql)
+            const row = stmt.get(...boundArgs)
+            if (!row) return null
+            return col ? row[col] : row
+          },
+        }
+      },
+    }
+
+    const getUserIndexes = () =>
+      sqlite
+        .prepare('PRAGMA index_list("products")')
+        .all()
+        .filter((i) => i.origin === 'c')
+        .map((i) => i.name)
+        .sort()
+
+    // Step 1: Initial creation with all index types
+    class Product {
+      static properties = {
+        id: { type: String, primaryKey: true },
+        sku: { type: String, index: { unique: true } },
+        price: { type: Number, index: 'DESC' },
+        categoryId: { type: String },
+        name: { type: String },
+        status: {
+          type: String,
+          index: { where: "status != 'archived'", name: 'idx_active_status' },
+        },
+        data: {
+          type: Object,
+          brand: { type: String, index: true },
+          rating: { type: Number, index: 'DESC' },
+        },
+      }
+
+      static indexes = [
+        ['categoryId', 'name'],
+        { columns: ['categoryId', 'price'], where: 'price > 0', name: 'idx_cat_price' },
+      ]
+    }
+
+    await new Migrations(d1Adapter, [Product]).run()
+    assert.deepStrictEqual(getUserIndexes(), [
+      'idx_active_status',
+      'idx_cat_price',
+      'products_categoryId_name_idx',
+      'products_data_brand_idx',
+      'products_data_rating_DESC_idx',
+      'products_price_DESC_idx',
+      'products_sku_idx',
+    ])
+
+    // Step 2: Add an unrelated column — unchanged indexes must NOT be dropped or recreated
+    executedSql.length = 0
+    Product.properties.notes = { type: String }
+    await new Migrations(d1Adapter, [Product]).run()
+
+    assert(
+      !executedSql.some((s) => s.startsWith('DROP INDEX')),
+      'Adding a column should not drop unchanged indexes'
+    )
+    assert(
+      !executedSql.some((s) => s.startsWith('CREATE') && s.includes('INDEX')),
+      'Adding a column should not recreate unchanged indexes'
+    )
+
+    // Step 3: Remove single, custom-named, JSON sub-field, and composite indexes
+    delete Product.properties.sku.index
+    delete Product.properties.status.index
+    delete Product.properties.data.rating.index
+    Product.indexes = []
+
+    await new Migrations(d1Adapter, [Product]).run()
+    assert.deepStrictEqual(
+      getUserIndexes(),
+      ['products_data_brand_idx', 'products_price_DESC_idx'],
+      'Removed indexes should be dropped from SQLite'
+    )
+
+    // Verify PK autoindex was preserved
+    const allAfterDrop = sqlite.prepare('PRAGMA index_list("products")').all()
+    assert(
+      allAfterDrop.some((i) => i.origin === 'pk'),
+      'Primary key autoindex should still exist after dropping user indexes'
+    )
+
+    // Step 4: Change sort direction (DESC -> ASC) drops old index and creates new index
+    Product.properties.price.index = 'ASC'
+    await new Migrations(d1Adapter, [Product]).run()
+    assert.deepStrictEqual(
+      getUserIndexes(),
+      ['products_data_brand_idx', 'products_price_ASC_idx'],
+      'Changing sort direction should drop old DESC index and create new ASC index'
+    )
+
+    // Step 5: Modify definition under the same custom index name (unique + where changed)
+    Product.properties.email = {
+      type: String,
+      index: { where: 'email IS NOT NULL', name: 'idx_email' },
+    }
+    await new Migrations(d1Adapter, [Product]).run()
+
+    Product.properties.email.index = {
+      unique: true,
+      where: "email != ''",
+      name: 'idx_email',
+    }
+    await new Migrations(d1Adapter, [Product]).run()
+
+    const emailIndexMeta = sqlite
+      .prepare('PRAGMA index_list("products")')
+      .all()
+      .find((i) => i.name === 'idx_email')
+    assert.strictEqual(emailIndexMeta.unique, 1, 'Recreated idx_email should now be unique')
+
+    const emailIndexMaster = sqlite
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_email'")
+      .get()
+    assert.strictEqual(
+      emailIndexMaster.sql,
+      "CREATE UNIQUE INDEX idx_email ON products (email) WHERE email != ''",
+      'Recreated idx_email SQL should reflect updated unique and where clause'
+    )
+
+    // Verify uniqueness is actually enforced by SQLite
+    sqlite.prepare("INSERT INTO products (id, email) VALUES ('1', 'a@example.com')").run()
+    assert.throws(
+      () => sqlite.prepare("INSERT INTO products (id, email) VALUES ('2', 'a@example.com')").run(),
+      /UNIQUE constraint failed/,
+      'Recreated unique index should enforce uniqueness in SQLite'
+    )
+
+    // Step 6: Remove ALL indexes — only PK autoindex should remain
+    delete Product.properties.price.index
+    delete Product.properties.email.index
+    delete Product.properties.data.brand.index
+    await new Migrations(d1Adapter, [Product]).run()
+
+    assert.deepStrictEqual(getUserIndexes(), [], 'All user-created indexes should be dropped')
+    assert(
+      sqlite
+        .prepare('PRAGMA index_list("products")')
+        .all()
+        .some((i) => i.origin === 'pk'),
+      'Primary key autoindex should still remain when all user indexes are removed'
+    )
+
+    // Step 7: Fast-path skip on subsequent run with identical schema
+    executedSql.length = 0
+    await new Migrations(d1Adapter, [Product]).run()
+    assert.strictEqual(executedSql.length, 0, 'Matching schemaHash should skip all DDL after dropping indexes')
+  }
+
   console.log('All unit tests passed successfully!')
 }
 

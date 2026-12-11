@@ -128,4 +128,31 @@ export async function test1(c) {
   console.log('r14:', r)
   assert(r.indexes.length == 13)
   assert(r.indexes.some((i) => i.name === 'products_data_status_idx'))
+
+  // Drop single index
+  r = await c.api.fetch(`/?removeIndex=true`, {
+    method: 'POST',
+    body: {},
+  })
+  console.log('r15:', r)
+  assert(r.indexes.length == 12)
+  assert(!r.indexes.some((i) => i.name === 'products_categoryId_idx'))
+
+  // Drop composite partial index with custom name
+  r = await c.api.fetch(`/?removeCompositeIndex=true`, {
+    method: 'POST',
+    body: {},
+  })
+  console.log('r16:', r)
+  assert(r.indexes.length == 11)
+  assert(!r.indexes.some((i) => i.name === 'products_active_category_price_idx'))
+
+  // Drop JSON sub-field index
+  r = await c.api.fetch(`/?removeJsonIndex=true`, {
+    method: 'POST',
+    body: {},
+  })
+  console.log('r17:', r)
+  assert(r.indexes.length == 10)
+  assert(!r.indexes.some((i) => i.name === 'products_data_tag_idx'))
 }

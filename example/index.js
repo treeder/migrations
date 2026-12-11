@@ -38,6 +38,15 @@ export default {
           index: { where: "json_extract(data, '$.status') != 'archived'" },
         }
       }
+      if (searchParams.get('removeIndex')) {
+        delete Product.properties.categoryId.index
+      }
+      if (searchParams.get('removeCompositeIndex')) {
+        Product.indexes = Product.indexes.filter((i) => i?.name !== 'products_active_category_price_idx')
+      }
+      if (searchParams.get('removeJsonIndex')) {
+        delete Product.properties.data.tag.index
+      }
       await init({ env })
 
       let r = await env.D1.prepare('PRAGMA table_list').run()

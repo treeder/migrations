@@ -175,6 +175,15 @@ export class Product {
 }
 ```
 
+#### Dropping & Updating Indexes
+
+Indexes are synced declaratively with your model definition:
+
+- **Dropping**: Removing an `index` option from a property (including JSON sub-fields) or removing an entry from `static indexes` automatically drops the index (`DROP INDEX IF EXISTS`) on the next migration run. SQLite autoindexes (`PRIMARY KEY` / `UNIQUE` constraints) are never dropped.
+- **Updating**: Modifying an existing index's `sort`, `unique`, `where`, `columns`, or `name` automatically drops the old index and creates the updated one.
+
+> **Note:** Because declarative sync reconciles all user-created indexes on a model's table, declare indexes for managed tables on the model class rather than inside arbitrary SQL migrations.
+
 ---
 
 ## Arbitrary Migrations & Data Updates
