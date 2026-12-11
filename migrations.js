@@ -264,18 +264,25 @@ export class Migrations {
     // Fetch existing index SQL definitions from sqlite_master to detect definition changes
     // (e.g., unique, where clause, or columns changed under the same index name)
     const existingSqlByName = new Map()
-    try {
-      const masterRes = await this.db
-        .prepare(`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? COLLATE NOCASE`)
-        .bind(tableName)
-        .run()
-      for (const row of masterRes?.results || []) {
-        if (row.name && row.sql) {
-          existingSqlByName.set(row.name, row.sql)
+    const hasRetainedIndexes = existingIndexes.some((i) => isDroppableIndex(i) && declared.has(i.name))
+    if (hasRetainedIndexes) {
+      try {
+        const masterRes = await this.db
+          .prepare(`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? COLLATE NOCASE`)
+          .bind(tableName)
+          .run()
+        for (const row of masterRes?.results || []) {
+          if (row.name && row.sql) {
+            existingSqlByName.set(row.name, row.sql)
+          }
         }
+      } catch (err) {
+        // Gracefully fall back if sqlite_master is unavailable (e.g. minimal mock DBs)
+        console.warn(
+          `[migrations] Failed to query sqlite_master for ${tableName}, falling back to index_list metadata:`,
+          err?.message || err
+        )
       }
-    } catch (err) {
-      // Gracefully fall back if sqlite_master is unavailable (e.g. minimal mock DBs)
     }
 
     const existingByName = new Map()
@@ -369,18 +376,7 @@ export class Migrations {
   }
 
   buildJsonIndexDef(tableName, colName, path, prop) {
-    let sort = ''
-    let where = ''
-    let customName = null
-    let unique = false
-    if (typeof prop.index === 'object') {
-      if (prop.index.sort) sort = prop.index.sort.toUpperCase()
-      if (prop.index.where) where = prop.index.where
-      if (prop.index.name) customName = prop.index.name
-      if (prop.index.unique) unique = true
-    } else if (typeof prop.index === 'string' && ['asc', 'desc'].includes(prop.index.toLowerCase())) {
-      sort = prop.index.toUpperCase()
-    }
+    const { sort, where, customName, unique } = parsePropertyIndexOptions(prop.index)
 
     const jsonPath = path.join('.')
     const pathSuffix = path.join('_')
@@ -429,18 +425,7 @@ export class Migrations {
   }
 
   buildPropertyIndexDef(tableName, propName, prop) {
-    let sort = ''
-    let where = ''
-    let customName = null
-    let unique = false
-    if (typeof prop.index === 'object') {
-      if (prop.index.sort) sort = prop.index.sort.toUpperCase()
-      if (prop.index.where) where = prop.index.where
-      if (prop.index.name) customName = prop.index.name
-      if (prop.index.unique) unique = true
-    } else if (typeof prop.index === 'string' && ['asc', 'desc'].includes(prop.index.toLowerCase())) {
-      sort = prop.index.toUpperCase()
-    }
+    const { sort, where, customName, unique } = parsePropertyIndexOptions(prop.index)
 
     const indexSuffix = sort ? `_${sort}` : ''
     const indexName = customName || `${tableName}_${propName}${indexSuffix}_idx`
@@ -535,6 +520,22 @@ async function getMigrationDetails(m) {
   }
 
   return { id, hash, content }
+}
+
+function parsePropertyIndexOptions(indexOpt) {
+  let sort = ''
+  let where = ''
+  let customName = null
+  let unique = false
+  if (indexOpt && typeof indexOpt === 'object') {
+    if (indexOpt.sort) sort = indexOpt.sort.toUpperCase()
+    if (indexOpt.where) where = indexOpt.where
+    if (indexOpt.name) customName = indexOpt.name
+    if (indexOpt.unique) unique = true
+  } else if (typeof indexOpt === 'string' && ['asc', 'desc'].includes(indexOpt.toLowerCase())) {
+    sort = indexOpt.toUpperCase()
+  }
+  return { sort, where, customName, unique }
 }
 
 function isDroppableIndex(indexInfo) {

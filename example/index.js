@@ -44,7 +44,7 @@ export default {
       if (searchParams.get('removeCompositeIndex')) {
         Product.indexes = Product.indexes.filter((i) => i?.name !== 'products_active_category_price_idx')
       }
-      if (searchParams.get('removeJsonIndex')) {
+      if (searchParams.get('removeJsonIndex') && Product.properties.data.tag) {
         delete Product.properties.data.tag.index
       }
       await init({ env })

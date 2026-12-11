@@ -634,10 +634,43 @@ async function runUnitTests() {
       'Recreated unique index should enforce uniqueness in SQLite'
     )
 
+    // Step 5b: Modify ONLY the where predicate (keeping unique=1 and partial=1 unchanged)
+    // and modify ONLY columns on a custom-named composite index — exercises sqlite_master SQL diffing
+    // independently of PRAGMA index_list metadata fallback
+    Product.properties.email.index = {
+      unique: true,
+      where: "email != '' AND email LIKE '%@%'",
+      name: 'idx_email',
+    }
+    Product.indexes = [{ columns: ['categoryId', 'name'], name: 'idx_custom_comp' }]
+    await new Migrations(d1Adapter, [Product]).run()
+
+    const updatedEmailMaster = sqlite
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_email'")
+      .get()
+    assert.strictEqual(
+      updatedEmailMaster.sql,
+      "CREATE UNIQUE INDEX idx_email ON products (email) WHERE email != '' AND email LIKE '%@%'",
+      'Changing only the where clause should recreate idx_email via sqlite_master SQL diffing'
+    )
+
+    Product.indexes = [{ columns: ['categoryId', 'price'], name: 'idx_custom_comp' }]
+    await new Migrations(d1Adapter, [Product]).run()
+
+    const updatedCompMaster = sqlite
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_custom_comp'")
+      .get()
+    assert.strictEqual(
+      updatedCompMaster.sql,
+      'CREATE INDEX idx_custom_comp ON products (categoryId, price)',
+      'Changing only columns on a custom-named composite index should recreate it via sqlite_master SQL diffing'
+    )
+
     // Step 6: Remove ALL indexes — only PK autoindex should remain
     delete Product.properties.price.index
     delete Product.properties.email.index
     delete Product.properties.data.brand.index
+    Product.indexes = []
     await new Migrations(d1Adapter, [Product]).run()
 
     assert.deepStrictEqual(getUserIndexes(), [], 'All user-created indexes should be dropped')
