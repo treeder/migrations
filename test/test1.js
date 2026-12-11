@@ -155,4 +155,13 @@ export async function test1(c) {
   console.log('r17:', r)
   assert(r.indexes.length == 10)
   assert(!r.indexes.some((i) => i.name === 'products_data_tag_idx'))
+
+  // Drop column with `drop: true` (also drops its partial index first)
+  r = await c.api.fetch(`/?dropColumn=true`, {
+    method: 'POST',
+    body: {},
+  })
+  console.log('r18:', r)
+  assert(!r.productsTable.some((p) => p.name === 'description'))
+  assert(!r.indexes.some((i) => i.name === 'products_description_idx'))
 }

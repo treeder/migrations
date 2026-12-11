@@ -686,6 +686,115 @@ async function runUnitTests() {
     executedSql.length = 0
     await new Migrations(d1Adapter, [Product]).run()
     assert.strictEqual(executedSql.length, 0, 'Matching schemaHash should skip all DDL after dropping indexes')
+
+    // Test 10: Real SQLite end-to-end column dropping via `drop: true`
+    const getColumnNames = (table) =>
+      sqlite
+        .prepare(`PRAGMA table_info("${table}")`)
+        .all()
+        .map((c) => c.name)
+        .sort()
+
+    const getTableUserIndexes = (table) =>
+      sqlite
+        .prepare(`PRAGMA index_list("${table}")`)
+        .all()
+        .filter((i) => i.origin === 'c')
+        .map((i) => i.name)
+        .sort()
+
+    // 10a. Fresh DB skips `drop: true` columns cleanly without creating or dropping them
+    class Account {
+      static properties = {
+        id: { type: String, primaryKey: true },
+        name: { type: String },
+        legacyCode: { type: String, drop: true },
+        legacyTag: { type: String, index: true },
+        meta: {
+          type: Object,
+          tag: { type: String, index: true },
+        },
+        keepMe: { type: String, index: true },
+      }
+    }
+
+    executedSql.length = 0
+    await new Migrations(d1Adapter, [Account]).run()
+    assert.deepStrictEqual(
+      getColumnNames('accounts'),
+      ['id', 'keepMe', 'legacyTag', 'meta', 'name'],
+      'Fresh table should omit properties marked drop: true'
+    )
+    assert(
+      !executedSql.some((s) => s.includes('DROP COLUMN')),
+      'Fresh table creation should not run DROP COLUMN for drop: true properties'
+    )
+    assert.deepStrictEqual(getTableUserIndexes('accounts'), [
+      'accounts_keepMe_idx',
+      'accounts_legacyTag_idx',
+      'accounts_meta_tag_idx',
+    ])
+
+    // 10b. Marking indexed regular & JSON columns with `drop: true` drops their indexes first, then drops the columns
+    Account.properties.legacyTag.drop = true
+    Account.properties.meta.drop = true
+    await new Migrations(d1Adapter, [Account]).run()
+
+    assert.deepStrictEqual(
+      getColumnNames('accounts'),
+      ['id', 'keepMe', 'name'],
+      'Columns marked drop: true should be dropped from SQLite'
+    )
+    assert.deepStrictEqual(
+      getTableUserIndexes('accounts'),
+      ['accounts_keepMe_idx'],
+      'Indexes on dropped columns (including JSON sub-field indexes) should be dropped'
+    )
+
+    // 10c. Removing a property WITHOUT `drop: true` drops its index but preserves the column
+    delete Account.properties.keepMe
+    await new Migrations(d1Adapter, [Account]).run()
+
+    assert.deepStrictEqual(
+      getColumnNames('accounts'),
+      ['id', 'keepMe', 'name'],
+      'Removing a property without drop: true must preserve the column'
+    )
+    assert.deepStrictEqual(
+      getTableUserIndexes('accounts'),
+      [],
+      'Removing a property without drop: true should still drop its index'
+    )
+
+    // 10d. Re-running with `drop: true` still present while adding another column is idempotent
+    executedSql.length = 0
+    Account.properties.plan = { type: String }
+    await new Migrations(d1Adapter, [Account]).run()
+
+    assert.deepStrictEqual(getColumnNames('accounts'), ['id', 'keepMe', 'name', 'plan'])
+    assert(
+      !executedSql.some((s) => s.includes('DROP COLUMN')),
+      'Already-dropped columns with drop: true should be a no-op on subsequent migrations'
+    )
+
+    // 10e. Deleting the `drop: true` entries after rollout updates schemaHash cleanly without errors
+    delete Account.properties.legacyCode
+    delete Account.properties.legacyTag
+    delete Account.properties.meta
+    await new Migrations(d1Adapter, [Account]).run()
+    assert.deepStrictEqual(getColumnNames('accounts'), ['id', 'keepMe', 'name', 'plan'])
+
+    // 10f. Creating a table with no active columns throws a clear error
+    class EmptyModel {
+      static properties = {
+        removed: { type: String, drop: true },
+      }
+    }
+    await assert.rejects(
+      () => new Migrations(d1Adapter, [EmptyModel]).run(),
+      /no active columns defined/,
+      'Creating a table with only drop: true columns should throw a clear error'
+    )
   }
 
   console.log('All unit tests passed successfully!')

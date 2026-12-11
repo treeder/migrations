@@ -223,15 +223,20 @@ export class Migrations {
 
   async createTable(tableName, clz) {
     console.log(`CREATING TABLE ${tableName}`)
-    let stmt = `CREATE TABLE ${tableName} (`
-    for (const propName in clz.properties) {
-      let prop = clz.properties[propName]
-      stmt += `${propName} ${this.toSQLiteType(prop.type)}`
-      if (prop.primaryKey) stmt += ' PRIMARY KEY'
-      stmt += ','
+    const colDefs = []
+    if (clz.properties) {
+      for (const propName in clz.properties) {
+        const prop = clz.properties[propName]
+        if (!prop || prop.drop) continue
+        let colDef = `${propName} ${this.toSQLiteType(prop.type)}`
+        if (prop.primaryKey) colDef += ' PRIMARY KEY'
+        colDefs.push(colDef)
+      }
     }
-    stmt = stmt.slice(0, -1)
-    stmt += ')'
+    if (colDefs.length === 0) {
+      throw new Error(`Cannot create table ${tableName}: no active columns defined`)
+    }
+    const stmt = `CREATE TABLE ${tableName} (${colDefs.join(',')})`
     console.log(stmt)
     await this.db.prepare(stmt).run()
     await this.checkForIndexes(tableName, clz)
@@ -239,20 +244,46 @@ export class Migrations {
 
   async checkForChanges(tableName, clz) {
     // Check if any properties changed and do alter tables if so
-    let r = await this.db.prepare(`PRAGMA table_info("${tableName}")`).run()
-    let columns = r.results || []
-    for (const propName in clz.properties) {
-      let prop = clz.properties[propName]
-      let col = columns.find((c) => c.name === propName)
-      if (!col) {
-        let stmt = `ALTER TABLE ${tableName} ADD COLUMN `
-        stmt += `${propName} ${this.toSQLiteType(prop.type)}`
-        if (prop.primaryKey) stmt += ' PRIMARY KEY'
-        console.log(stmt)
-        await this.db.prepare(stmt).run()
+    const r = await this.db.prepare(`PRAGMA table_info("${tableName}")`).run()
+    const columns = r.results || []
+    const columnsToDrop = []
+
+    if (clz.properties) {
+      for (const propName in clz.properties) {
+        const prop = clz.properties[propName]
+        if (!prop) continue
+        const col = columns.find((c) => c.name === propName)
+        if (prop.drop) {
+          if (col) {
+            columnsToDrop.push(propName)
+          }
+          continue
+        }
+        if (!col) {
+          let stmt = `ALTER TABLE ${tableName} ADD COLUMN `
+          stmt += `${propName} ${this.toSQLiteType(prop.type)}`
+          if (prop.primaryKey) stmt += ' PRIMARY KEY'
+          console.log(stmt)
+          await this.db.prepare(stmt).run()
+        }
       }
     }
+
+    // Sync indexes before dropping columns so SQLite allows dropping columns whose indexes were removed
     await this.checkForIndexes(tableName, clz)
+
+    for (const colName of columnsToDrop) {
+      await this.dropColumn(tableName, colName)
+    }
+  }
+
+  async dropColumn(tableName, colName) {
+    const safeTable = `"${tableName.replace(/"/g, '""')}"`
+    const safeCol = `"${colName.replace(/"/g, '""')}"`
+    const stmt = `ALTER TABLE ${safeTable} DROP COLUMN ${safeCol}`
+    console.log('dropping column', stmt)
+    const dr = await this.db.prepare(stmt).run()
+    console.log('COLUMN DROPPED', dr)
   }
 
   async checkForIndexes(tableName, clz) {
@@ -339,7 +370,7 @@ export class Migrations {
     if (clz.properties) {
       for (const propName in clz.properties) {
         const prop = clz.properties[propName]
-        if (!prop || typeof prop !== 'object') continue
+        if (!prop || typeof prop !== 'object' || prop.drop) continue
         if (prop.index) {
           const def = this.buildPropertyIndexDef(tableName, propName, prop)
           declared.set(def.name, def)
@@ -360,11 +391,11 @@ export class Migrations {
 
   collectSubFieldIndexes(tableName, colName, prop, path = [], declared = new Map()) {
     if (!prop || typeof prop !== 'object') return
-    const reservedKeys = ['type', 'primaryKey', 'index', 'parse', 'default']
+    const reservedKeys = ['type', 'primaryKey', 'index', 'parse', 'default', 'drop']
     for (const key in prop) {
       if (reservedKeys.includes(key)) continue
       const subProp = prop[key]
-      if (!subProp || typeof subProp !== 'object') continue
+      if (!subProp || typeof subProp !== 'object' || subProp.drop) continue
 
       const currentPath = [...path, key]
       if (subProp.index) {
