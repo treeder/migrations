@@ -223,15 +223,20 @@ export class Migrations {
 
   async createTable(tableName, clz) {
     console.log(`CREATING TABLE ${tableName}`)
-    let stmt = `CREATE TABLE ${tableName} (`
-    for (const propName in clz.properties) {
-      let prop = clz.properties[propName]
-      stmt += `${propName} ${this.toSQLiteType(prop.type)}`
-      if (prop.primaryKey) stmt += ' PRIMARY KEY'
-      stmt += ','
+    const colDefs = []
+    if (clz.properties) {
+      for (const propName in clz.properties) {
+        const prop = clz.properties[propName]
+        if (!prop || prop.drop) continue
+        let colDef = `${propName} ${this.toSQLiteType(prop.type)}`
+        if (prop.primaryKey) colDef += ' PRIMARY KEY'
+        colDefs.push(colDef)
+      }
     }
-    stmt = stmt.slice(0, -1)
-    stmt += ')'
+    if (colDefs.length === 0) {
+      throw new Error(`Cannot create table ${tableName}: no active columns defined`)
+    }
+    const stmt = `CREATE TABLE ${tableName} (${colDefs.join(',')})`
     console.log(stmt)
     await this.db.prepare(stmt).run()
     await this.checkForIndexes(tableName, clz)
@@ -239,157 +244,226 @@ export class Migrations {
 
   async checkForChanges(tableName, clz) {
     // Check if any properties changed and do alter tables if so
-    let r = await this.db.prepare(`PRAGMA table_info("${tableName}")`).run()
-    let columns = r.results || []
-    for (const propName in clz.properties) {
-      let prop = clz.properties[propName]
-      let col = columns.find((c) => c.name === propName)
-      if (!col) {
-        let stmt = `ALTER TABLE ${tableName} ADD COLUMN `
-        stmt += `${propName} ${this.toSQLiteType(prop.type)}`
-        if (prop.primaryKey) stmt += ' PRIMARY KEY'
-        console.log(stmt)
-        await this.db.prepare(stmt).run()
+    const r = await this.db.prepare(`PRAGMA table_info("${tableName}")`).run()
+    const columns = r.results || []
+    const columnsToDrop = []
+
+    if (clz.properties) {
+      for (const propName in clz.properties) {
+        const prop = clz.properties[propName]
+        if (!prop) continue
+        const col = columns.find((c) => c.name === propName)
+        if (prop.drop) {
+          if (col) {
+            columnsToDrop.push(propName)
+          }
+          continue
+        }
+        if (!col) {
+          let stmt = `ALTER TABLE ${tableName} ADD COLUMN `
+          stmt += `${propName} ${this.toSQLiteType(prop.type)}`
+          if (prop.primaryKey) stmt += ' PRIMARY KEY'
+          console.log(stmt)
+          await this.db.prepare(stmt).run()
+        }
       }
     }
+
+    // Sync indexes before dropping columns so SQLite allows dropping columns whose indexes were removed
     await this.checkForIndexes(tableName, clz)
+
+    for (const colName of columnsToDrop) {
+      await this.dropColumn(tableName, colName)
+    }
+  }
+
+  async dropColumn(tableName, colName) {
+    const safeTable = `"${tableName.replace(/"/g, '""')}"`
+    const safeCol = `"${colName.replace(/"/g, '""')}"`
+    const stmt = `ALTER TABLE ${safeTable} DROP COLUMN ${safeCol}`
+    console.log('dropping column', stmt)
+    const dr = await this.db.prepare(stmt).run()
+    console.log('COLUMN DROPPED', dr)
   }
 
   async checkForIndexes(tableName, clz) {
-    for (const propName in clz.properties) {
-      let prop = clz.properties[propName]
-      if (prop.index) {
-        await this.checkForIndex(tableName, propName, prop)
+    const declared = this.getDeclaredIndexes(tableName, clz)
+
+    const idxRes = await this.db.prepare(`PRAGMA index_list("${tableName}")`).run()
+    const existingIndexes = idxRes.results || []
+
+    // Fetch existing index SQL definitions from sqlite_master to detect definition changes
+    // (e.g., unique, where clause, or columns changed under the same index name)
+    const existingSqlByName = new Map()
+    const hasRetainedIndexes = existingIndexes.some((i) => isDroppableIndex(i) && declared.has(i.name))
+    if (hasRetainedIndexes) {
+      try {
+        const masterRes = await this.db
+          .prepare(`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? COLLATE NOCASE`)
+          .bind(tableName)
+          .run()
+        for (const row of masterRes?.results || []) {
+          if (row.name && row.sql) {
+            existingSqlByName.set(row.name, row.sql)
+          }
+        }
+      } catch (err) {
+        // Gracefully fall back if sqlite_master is unavailable (e.g. minimal mock DBs)
+        console.warn(
+          `[migrations] Failed to query sqlite_master for ${tableName}, falling back to index_list metadata:`,
+          err?.message || err
+        )
       }
-      await this.checkForSubFieldIndexes(tableName, propName, prop)
+    }
+
+    const existingByName = new Map()
+    for (const existing of existingIndexes) {
+      existingByName.set(existing.name, existing)
+    }
+
+    // 1. Drop any user-created index on this table that is no longer declared on the model
+    for (const existing of existingIndexes) {
+      if (!isDroppableIndex(existing)) continue
+      if (!declared.has(existing.name)) {
+        await this.dropIndex(existing.name)
+        existingByName.delete(existing.name)
+      }
+    }
+
+    // 2. Create missing indexes, and recreate indexes whose definition changed
+    for (const [indexName, def] of declared) {
+      const existing = existingByName.get(indexName)
+      if (existing) {
+        const existingSql = existingSqlByName.get(indexName)
+        const definitionChanged = existingSql
+          ? normalizeIndexSql(existingSql) !== normalizeIndexSql(def.createStmt)
+          : hasIndexMetadataMismatch(existing, def)
+
+        if (!definitionChanged) {
+          continue
+        }
+
+        if (!isDroppableIndex(existing)) {
+          continue
+        }
+
+        console.log(`${def.kind} definition changed, dropping to recreate:`, indexName)
+        await this.dropIndex(indexName)
+      }
+
+      console.log(`${def.kind} does not exist, creating it`, def.createStmt)
+      const dr = await this.db.prepare(def.createStmt).run()
+      console.log(`${def.kind.toUpperCase()} CREATED`, dr)
+    }
+  }
+
+  async dropIndex(indexName) {
+    const safeName = `"${indexName.replace(/"/g, '""')}"`
+    const stmt = `DROP INDEX IF EXISTS ${safeName}`
+    console.log('dropping index', stmt)
+    const dr = await this.db.prepare(stmt).run()
+    console.log('INDEX DROPPED', dr)
+  }
+
+  getDeclaredIndexes(tableName, clz) {
+    const declared = new Map()
+    if (clz.properties) {
+      for (const propName in clz.properties) {
+        const prop = clz.properties[propName]
+        if (!prop || typeof prop !== 'object' || prop.drop) continue
+        if (prop.index) {
+          const def = this.buildPropertyIndexDef(tableName, propName, prop)
+          declared.set(def.name, def)
+        }
+        this.collectSubFieldIndexes(tableName, propName, prop, [], declared)
+      }
     }
     if (clz.indexes) {
       for (const indexDef of clz.indexes) {
-        await this.checkCompositeIndex(tableName, indexDef)
+        const def = this.buildCompositeIndexDef(tableName, indexDef)
+        if (def) {
+          declared.set(def.name, def)
+        }
       }
     }
+    return declared
   }
 
-  async checkForSubFieldIndexes(tableName, colName, prop, path = []) {
+  collectSubFieldIndexes(tableName, colName, prop, path = [], declared = new Map()) {
     if (!prop || typeof prop !== 'object') return
-    const reservedKeys = ['type', 'primaryKey', 'index', 'parse', 'default']
+    const reservedKeys = ['type', 'primaryKey', 'index', 'parse', 'default', 'drop']
     for (const key in prop) {
       if (reservedKeys.includes(key)) continue
       const subProp = prop[key]
-      if (!subProp || typeof subProp !== 'object') continue
+      if (!subProp || typeof subProp !== 'object' || subProp.drop) continue
 
       const currentPath = [...path, key]
       if (subProp.index) {
-        await this.checkForJsonIndex(tableName, colName, currentPath, subProp)
+        const def = this.buildJsonIndexDef(tableName, colName, currentPath, subProp)
+        declared.set(def.name, def)
       }
-      await this.checkForSubFieldIndexes(tableName, colName, subProp, currentPath)
+      this.collectSubFieldIndexes(tableName, colName, subProp, currentPath, declared)
     }
   }
 
-  async checkForJsonIndex(tableName, colName, path, prop) {
-    if (prop.index) {
-      let sort = ''
-      let where = ''
-      let customName = null
-      if (typeof prop.index === 'object') {
-        if (prop.index.sort) sort = prop.index.sort.toUpperCase()
-        if (prop.index.where) where = prop.index.where
-        if (prop.index.name) customName = prop.index.name
-      } else if (typeof prop.index === 'string' && ['asc', 'desc'].includes(prop.index.toLowerCase())) {
-        sort = prop.index.toUpperCase()
-      }
+  buildJsonIndexDef(tableName, colName, path, prop) {
+    const { sort, where, customName, unique } = parsePropertyIndexOptions(prop.index)
 
-      let jsonPath = path.join('.')
-      let pathSuffix = path.join('_')
-      let indexSuffix = sort ? `_${sort}` : ''
-      let indexName = customName || `${tableName}_${colName}_${pathSuffix}${indexSuffix}_idx`
-      let stmt = `PRAGMA index_list("${tableName}")`
-      let idx = await this.db.prepare(stmt).run()
-      let existingIndex = (idx.results || []).find((i) => i.name === indexName)
-      if (existingIndex) {
-        return
-      }
-      let colExpr = `json_extract(${colName}, '$.${jsonPath}')`
-      if (sort) colExpr += ` ${sort}`
-      let whereClause = where ? ` WHERE ${where}` : ''
-      stmt = `CREATE${prop.index.unique ? ' UNIQUE' : ''} INDEX IF NOT EXISTS ${indexName} ON ${tableName} (${colExpr})${whereClause}`
-      console.log('json index does not exist, creating it', stmt)
-      let dr = await this.db.prepare(stmt).run()
-      console.log('JSON INDEX CREATED', dr)
-    }
+    const jsonPath = path.join('.')
+    const pathSuffix = path.join('_')
+    const indexSuffix = sort ? `_${sort}` : ''
+    const indexName = customName || `${tableName}_${colName}_${pathSuffix}${indexSuffix}_idx`
+    let colExpr = `json_extract(${colName}, '$.${jsonPath}')`
+    if (sort) colExpr += ` ${sort}`
+    const whereClause = where ? ` WHERE ${where}` : ''
+    const createStmt = `CREATE${unique ? ' UNIQUE' : ''} INDEX IF NOT EXISTS ${indexName} ON ${tableName} (${colExpr})${whereClause}`
+    return { name: indexName, createStmt, unique, where, kind: 'json index' }
   }
 
-  async checkCompositeIndex(tableName, indexDef) {
+  buildCompositeIndexDef(tableName, indexDef) {
     let columns = []
     let unique = false
     let where = ''
     let customName = null
     if (Array.isArray(indexDef)) {
       columns = indexDef
-    } else {
+    } else if (indexDef && typeof indexDef === 'object') {
       columns = indexDef.columns
-      unique = indexDef.unique
-      where = indexDef.where
-      customName = indexDef.name
+      unique = Boolean(indexDef.unique)
+      where = indexDef.where || ''
+      customName = indexDef.name || null
     }
-    if (!columns || columns.length === 0) return
+    if (!columns || columns.length === 0) return null
 
-    let cleanCols = columns.map((col) => col.trim().replace(/[^\w]+/g, '_'))
-    let indexName = customName || `${tableName}_${cleanCols.join('_')}_idx`
-    let stmt = `PRAGMA index_list("${tableName}")`
-    let idx = await this.db.prepare(stmt).run()
-    let existingIndex = (idx.results || []).find((i) => i.name === indexName)
-    if (existingIndex) {
-      return
-    }
-    let sqlCols = columns.map((col) => {
+    const cleanCols = columns.map((col) => col.trim().replace(/[^\w]+/g, '_'))
+    const indexName = customName || `${tableName}_${cleanCols.join('_')}_idx`
+    const sqlCols = columns.map((col) => {
       col = col.trim()
-      let parts = col.split(/\s+/)
+      const parts = col.split(/\s+/)
       let field = parts[0]
-      let sort = parts.slice(1).join(' ')
+      const sort = parts.slice(1).join(' ')
       if (field.includes('.') && !field.includes('(')) {
-        let dotParts = field.split('.')
-        let root = dotParts[0]
-        let path = dotParts.slice(1).join('.')
+        const dotParts = field.split('.')
+        const root = dotParts[0]
+        const path = dotParts.slice(1).join('.')
         field = `json_extract(${root}, '$.${path}')`
       }
       return sort ? `${field} ${sort}` : field
     })
-    let whereClause = where ? ` WHERE ${where}` : ''
-    stmt = `CREATE${unique ? ' UNIQUE' : ''} INDEX IF NOT EXISTS ${indexName} ON ${tableName} (${sqlCols.join(', ')})${whereClause}`
-    console.log('composite index does not exist, creating it', stmt)
-    let dr = await this.db.prepare(stmt).run()
-    console.log('COMPOSITE INDEX CREATED', dr)
+    const whereClause = where ? ` WHERE ${where}` : ''
+    const createStmt = `CREATE${unique ? ' UNIQUE' : ''} INDEX IF NOT EXISTS ${indexName} ON ${tableName} (${sqlCols.join(', ')})${whereClause}`
+    return { name: indexName, createStmt, unique, where, kind: 'composite index' }
   }
 
-  async checkForIndex(tableName, propName, prop) {
-    if (prop.index) {
-      let sort = ''
-      let where = ''
-      let customName = null
-      if (typeof prop.index === 'object') {
-        if (prop.index.sort) sort = prop.index.sort.toUpperCase()
-        if (prop.index.where) where = prop.index.where
-        if (prop.index.name) customName = prop.index.name
-      } else if (typeof prop.index === 'string' && ['asc', 'desc'].includes(prop.index.toLowerCase())) {
-        sort = prop.index.toUpperCase()
-      }
+  buildPropertyIndexDef(tableName, propName, prop) {
+    const { sort, where, customName, unique } = parsePropertyIndexOptions(prop.index)
 
-      let indexSuffix = sort ? `_${sort}` : ''
-      let indexName = customName || `${tableName}_${propName}${indexSuffix}_idx`
-      let stmt = `PRAGMA index_list("${tableName}")`
-      let idx = await this.db.prepare(stmt).run()
-      let existingIndex = (idx.results || []).find((i) => i.name === indexName)
-      if (existingIndex) {
-        return
-      }
-      let columnWithSort = sort ? `${propName} ${sort}` : propName
-      let whereClause = where ? ` WHERE ${where}` : ''
-      stmt = `CREATE${prop.index.unique ? ' UNIQUE' : ''} INDEX IF NOT EXISTS ${indexName} ON ${tableName} (${columnWithSort})${whereClause}`
-      console.log('index does not exist, creating it', stmt)
-      let dr = await this.db.prepare(stmt).run()
-      console.log('INDEX CREATED', dr)
-    }
+    const indexSuffix = sort ? `_${sort}` : ''
+    const indexName = customName || `${tableName}_${propName}${indexSuffix}_idx`
+    const columnWithSort = sort ? `${propName} ${sort}` : propName
+    const whereClause = where ? ` WHERE ${where}` : ''
+    const createStmt = `CREATE${unique ? ' UNIQUE' : ''} INDEX IF NOT EXISTS ${indexName} ON ${tableName} (${columnWithSort})${whereClause}`
+    return { name: indexName, createStmt, unique, where, kind: 'index' }
   }
 
   toSQLiteType(type) {
@@ -477,6 +551,49 @@ async function getMigrationDetails(m) {
   }
 
   return { id, hash, content }
+}
+
+function parsePropertyIndexOptions(indexOpt) {
+  let sort = ''
+  let where = ''
+  let customName = null
+  let unique = false
+  if (indexOpt && typeof indexOpt === 'object') {
+    if (indexOpt.sort) sort = indexOpt.sort.toUpperCase()
+    if (indexOpt.where) where = indexOpt.where
+    if (indexOpt.name) customName = indexOpt.name
+    if (indexOpt.unique) unique = true
+  } else if (typeof indexOpt === 'string' && ['asc', 'desc'].includes(indexOpt.toLowerCase())) {
+    sort = indexOpt.toUpperCase()
+  }
+  return { sort, where, customName, unique }
+}
+
+function isDroppableIndex(indexInfo) {
+  if (!indexInfo || !indexInfo.name) return false
+  // Never drop SQLite autoindexes created by PRIMARY KEY or UNIQUE constraints
+  if (indexInfo.name.startsWith('sqlite_autoindex_')) return false
+  // In SQLite PRAGMA index_list, origin 'c' = CREATE INDEX, 'u' = UNIQUE constraint, 'pk' = PRIMARY KEY
+  if (indexInfo.origin && indexInfo.origin !== 'c') return false
+  return true
+}
+
+function normalizeIndexSql(sql) {
+  return sql
+    .trim()
+    .replace(/^CREATE(?:\s+(UNIQUE))?\s+INDEX\s+IF\s+NOT\s+EXISTS\s+/i, (_, unique) =>
+      unique ? 'CREATE UNIQUE INDEX ' : 'CREATE INDEX '
+    )
+}
+
+function hasIndexMetadataMismatch(existing, def) {
+  if (typeof existing.unique === 'number' && Boolean(existing.unique) !== Boolean(def.unique)) {
+    return true
+  }
+  if (typeof existing.partial === 'number' && Boolean(existing.partial) !== Boolean(def.where)) {
+    return true
+  }
+  return false
 }
 
 async function executeArbitraryMigration(db, m) {

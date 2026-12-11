@@ -53,6 +53,24 @@ await migrations.run()
 
 If you add new properties or indexes to your classes, the database will automatically update the next time you run it.
 
+### Dropping Columns
+
+Removing a property from `static properties` does **not** automatically drop the database column (to prevent accidental data loss). To explicitly drop a column, set `drop: true` on the property:
+
+```js
+export class Product {
+  static properties = {
+    id: { type: String, primaryKey: true },
+    name: { type: String },
+    legacySku: { type: String, drop: true }, // Drops any index on legacySku, then runs ALTER TABLE ... DROP COLUMN
+  }
+}
+```
+
+- **Fresh-database safe & idempotent:** `CREATE TABLE` skips `drop: true` properties, and `ALTER TABLE ... DROP COLUMN` only runs if the column currently exists in `PRAGMA table_info`.
+- **Automatic index ordering:** Any property or JSON sub-field indexes on a `drop: true` column are dropped before the column itself is dropped (make sure to also remove the column from any `static indexes` composite definitions).
+- **Safe cleanup:** Once the rollout completes, you can delete the `drop: true` property from the model class on a later deploy.
+
 ### Indexes
 
 Add an `index` property to any field:
@@ -174,6 +192,15 @@ export class Product {
   ]
 }
 ```
+
+#### Dropping & Updating Indexes
+
+Indexes are synced declaratively with your model definition:
+
+- **Dropping**: Removing an `index` option from a property (including JSON sub-fields) or removing an entry from `static indexes` automatically drops the index (`DROP INDEX IF EXISTS`) on the next migration run. SQLite autoindexes (`PRIMARY KEY` / `UNIQUE` constraints) are never dropped.
+- **Updating**: Modifying an existing index's `sort`, `unique`, `where`, `columns`, or `name` automatically drops the old index and creates the updated one.
+
+> **Note:** Because declarative sync reconciles all user-created indexes on a model's table, declare indexes for managed tables on the model class rather than inside arbitrary SQL migrations.
 
 ---
 
